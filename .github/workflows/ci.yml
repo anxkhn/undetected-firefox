@@ -1,0 +1,79 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: test ${{ matrix.os }} py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --dev --python ${{ matrix.python }}
+      - name: lint
+        run: uv run ruff check src tests
+      - name: format check
+        run: uv run black --check --diff src tests
+      - name: unit tests
+        run: uv run pytest -q
+
+  planner:
+    name: patch planner against a real Firefox (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --dev
+
+      - name: fetch Firefox (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -sL -o firefox.tar.xz \
+            "https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US"
+          tar -xJf firefox.tar.xz
+          echo "UFX_TEST_XUL_LINUX=$PWD/firefox/libxul.so" >> "$GITHUB_ENV"
+          echo "UFX_FIREFOX=$PWD/firefox" >> "$GITHUB_ENV"
+
+      - name: fetch Firefox (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          curl -sL -o firefox.dmg \
+            "https://download.mozilla.org/?product=firefox-latest-ssl&os=osx&lang=en-US"
+          hdiutil attach -nobrowse -quiet firefox.dmg -mountpoint /Volumes/ufx
+          cp -R /Volumes/ufx/Firefox.app "$PWD/Firefox.app"
+          hdiutil detach -quiet /Volumes/ufx
+          echo "UFX_TEST_XUL_MACOS=$PWD/Firefox.app/Contents/MacOS/XUL" >> "$GITHUB_ENV"
+          echo "UFX_FIREFOX=$PWD/Firefox.app" >> "$GITHUB_ENV"
+
+      - name: fetch Firefox (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US" -OutFile firefox.exe
+          & 7z x -y -o"$PWD\ff" firefox.exe "core/*" | Out-Null
+          "UFX_TEST_XUL_WINDOWS=$PWD\ff\core\xul.dll" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "UFX_FIREFOX=$PWD\ff\core" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: discovery and version
+        run: uv run ufx info
+
+      - name: plan the patch against the shipped library
+        run: uv run ufx inspect
+
+      - name: apply and verify against the full-size library
+        run: uv run pytest -q tests/test_crossplatform.py -k real_library
