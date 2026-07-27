@@ -1,0 +1,71 @@
+[project]
+name = "undetected-firefox"
+version = "0.1.0"
+description = "A surgically patched, Marionette-driven Firefox that does not know it is being controlled."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MPL-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "anxkhn", email = "83116240+anxkhn@users.noreply.github.com" }]
+keywords = [
+    "firefox",
+    "geckodriver",
+    "selenium",
+    "marionette",
+    "webdriver",
+    "anti-bot",
+    "bot-detection",
+    "undetected",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Internet :: WWW/HTTP :: Browsers",
+]
+dependencies = ["selenium>=4.20"]
+
+[project.urls]
+Homepage = "https://github.com/anxkhn/undetected-firefox"
+Repository = "https://github.com/anxkhn/undetected-firefox"
+Issues = "https://github.com/anxkhn/undetected-firefox/issues"
+
+[project.scripts]
+ufx = "undetected_firefox.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = "src"
+module-name = "undetected_firefox"
+
+[dependency-groups]
+dev = [
+    "black>=26.5.1",
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+
+# Ruff is the linter here, black is the formatter. Their line lengths match so
+# E501 only ever fires on things black cannot wrap, such as comments,
+# docstrings and long string literals.
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
