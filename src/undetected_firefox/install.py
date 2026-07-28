@@ -222,33 +222,146 @@ def _entitlements(bundle: Path) -> bytes | None:
     return plistlib.dumps(parsed)
 
 
+MACHO_MAGICS = (
+    b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64, little endian
+    b"\xce\xfa\xed\xfe",  # MH_MAGIC, little endian
+    b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+    b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+)
+
+
+def _is_macho(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(4) in MACHO_MAGICS
+    except OSError:
+        return False
+
+
+def _signable_targets(bundle: Path) -> tuple[list[Path], list[Path]]:
+    """Nested bundles and loose Mach-O files, both ordered deepest first."""
+    nested: list[Path] = []
+    loose: list[Path] = []
+    for path in bundle.rglob("*"):
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            if path.suffix in (".app", ".framework") and path != bundle:
+                nested.append(path)
+            continue
+        if _is_macho(path):
+            loose.append(path)
+    depth = lambda p: len(p.relative_to(bundle).parts)  # noqa: E731
+    nested.sort(key=depth, reverse=True)
+    # Anything inside a nested bundle is covered when that bundle is signed.
+    loose = [p for p in loose if not any(n in p.parents for n in nested)]
+    loose.sort(key=depth, reverse=True)
+    return nested, loose
+
+
+def _has_hardened_runtime(target: Path) -> bool:
+    """Whether the existing signature sets the hardened runtime flag (0x10000).
+
+    This must be preserved rather than assumed.  A release Firefox is signed
+    with the hardened runtime and carries ``disable-library-validation``, so
+    re-signing without the flag would weaken it.  Playwright's Firefox is
+    ``adhoc,linker-signed`` with no hardened runtime and no entitlements, so
+    *adding* the flag switches on library validation, and dyld then refuses to
+    map the ad-hoc dylibs sitting next to the executable.
+    """
+    proc = subprocess.run(
+        ["codesign", "-dv", "--verbose=2", str(target)], capture_output=True, text=True
+    )
+    for line in (proc.stderr or "").splitlines():
+        if "flags=" in line:
+            return "runtime" in line.split("flags=", 1)[1]
+    return False
+
+
+def _codesign(target: Path, entitlements: Path | None = None, *, runtime: bool = False) -> None:
+    cmd = ["codesign", "--force", "--sign", "-", "--timestamp=none"]
+    if runtime:
+        cmd += ["--options", "runtime"]
+    if entitlements:
+        cmd += ["--entitlements", str(entitlements)]
+    cmd.append(str(target))
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"codesign failed for {target}: {proc.stderr.strip()}")
+
+
 def resign_macos_bundle(bundle: Path) -> None:
     """Ad-hoc re-sign a modified .app so the kernel will exec it.
 
-    Modifying XUL invalidates the Developer ID signature.  On Apple silicon an
-    invalid signature is fatal, so the bundle is re-signed ad hoc.  The original
-    entitlements are preserved except for the ones only a real team identity may
-    assert. Keeping those causes an immediate SIGKILL.
+    Modifying XUL invalidates the Developer ID signature, and on Apple silicon an
+    invalid signature is fatal.
+
+    ``codesign --deep`` is not sufficient and is deprecated by Apple.  It leaves
+    loose dylibs beside the main executable carrying their original team
+    identity, and dyld then refuses to map them::
+
+        Library not loaded: @rpath/libmozglue.dylib
+          Reason: mapping process and mapped file (non-platform) have different
+          Team IDs
+
+    Firefox keeps roughly a dozen dylibs in ``Contents/MacOS`` next to the
+    executable, so everything is signed explicitly, innermost first: nested
+    bundles, then loose Mach-O files, then the outer bundle.  Only the outer
+    bundle carries entitlements, and only those an ad-hoc signature is permitted
+    to assert; keeping ``com.apple.application-identifier`` and friends causes an
+    immediate SIGKILL at exec with no diagnostic.
+
+    The hardened runtime flag is preserved from the original signature rather
+    than assumed, because adding it to a build that did not have it turns on
+    library validation and breaks dyld.
     """
+    # Read the existing posture before touching anything.  Both of these are
+    # derived from the main executable's current signature, so reading them
+    # after re-signing it would return the values we just wrote.
+    runtime = _has_hardened_runtime(bundle)
+    entitlements = _entitlements(bundle)
+
     subprocess.run(["xattr", "-cr", str(bundle)], capture_output=True)
-    ents = _entitlements(bundle)
-    cmd = ["codesign", "--force", "--deep", "--sign", "-", "--options", "runtime"]
+
     tmp = None
-    if ents:
+    if entitlements:
         tmp = bundle.parent / ".ufx-entitlements.plist"
-        tmp.write_bytes(ents)
-        cmd += ["--entitlements", str(tmp)]
-    cmd.append(str(bundle))
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if tmp:
-        tmp.unlink(missing_ok=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"codesign failed: {proc.stderr.strip()}")
+        tmp.write_bytes(entitlements)
+    try:
+        nested, loose = _signable_targets(bundle)
+        # Under the hardened runtime every image in the process needs the same
+        # entitlements, or library validation rejects the ones that lack
+        # disable-library-validation.  This is what --deep did implicitly.
+        for target in nested:
+            _codesign(target, tmp, runtime=runtime)
+        for target in loose:
+            _codesign(target, tmp, runtime=runtime)
+        _codesign(bundle, tmp, runtime=runtime)
+    finally:
+        if tmp:
+            tmp.unlink(missing_ok=True)
+
     check = subprocess.run(
-        ["codesign", "--verify", "--verbose", str(bundle)], capture_output=True, text=True
+        ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(bundle)],
+        capture_output=True,
+        text=True,
     )
     if check.returncode != 0:
         raise RuntimeError(f"codesign verification failed: {check.stderr.strip()}")
+
+    # A valid signature is necessary but not sufficient: a bundle can verify and
+    # still fail to exec, for example when dyld refuses to map a dylib whose
+    # entitlements no longer match the process. Actually run the thing.
+    executable = Layout(bundle).binary
+    smoke = subprocess.run(
+        [str(executable), "--version"], capture_output=True, text=True, timeout=120
+    )
+    if smoke.returncode != 0 or "Firefox" not in smoke.stdout:
+        detail = (smoke.stderr or smoke.stdout).strip().splitlines()
+        raise RuntimeError(
+            "patched bundle will not execute after re-signing: "
+            + (detail[0] if detail else f"exit {smoke.returncode}")
+        )
 
 
 @dataclass
